@@ -1,0 +1,23 @@
+name: Shared AI checks
+on:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Inspect changes with the base branch verifier
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          TARGET: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -eu
+          test -f scripts/verify || { echo 'Base verifier not yet installed'; exit 2; }
+          python3 -I scripts/verify --base "$(git merge-base "$BASE" "$TARGET")" --head "$TARGET"

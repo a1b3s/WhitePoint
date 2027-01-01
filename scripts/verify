@@ -1,0 +1,143 @@
+#!/usr/bin/env python3
+"""Read-only baseline check. Does not import or run repository code."""
+import argparse, ast, collections, json, os, pathlib, re, subprocess, sys
+
+POINTERS = ("AGENTS.md", "CLAUDE.md", "GEMINI.md")
+POLICY = ("scripts/verify", "docs/ai-development.md") + POINTERS
+MARKER = b"<!-- shared-ai-checks:v1 -->"
+LIMIT = 2_000_000
+ROOT = pathlib.Path.cwd()
+MIRRORS = (("src/engine.js", "site/public/shindan/engine.js"),
+           ("src/ui.js", "site/public/shindan/ui.js"))
+
+def git(*args):
+    p = subprocess.run(["git", "-c", "core.fsmonitor=false", *args], stdout=subprocess.PIPE,
+                       stderr=subprocess.PIPE, timeout=30, check=True)
+    return p.stdout
+
+def commit(ref):
+    if not re.fullmatch(r"[a-fA-F0-9]{7,64}|HEAD(?:~[0-9]+|\^)?",ref):
+        raise ValueError("use commit SHA or HEAD")
+    return git("rev-parse","--verify",ref+"^{commit}").decode().strip()
+
+def paths(*args):
+    return set(os.fsdecode(x) for x in git(*args).split(b"\0") if x)
+
+def read(ref, name):
+    if ref:
+        line = git("ls-tree", "-z", ref, "--", ":(literal)"+name)
+        if not line:
+            return None
+        if not line.startswith((b"100644 ", b"100755 ")):
+            raise ValueError("unsupported Git object")
+        oid = line.split(b"\t",1)[0].split()[2].decode()
+        if int(git("cat-file","-s",oid)) > LIMIT:
+            raise ValueError("too large")
+        return git("cat-file","blob",oid)
+    path = ROOT / name
+    if path.is_symlink() or path.resolve() != path:
+        raise ValueError("unsafe path")
+    if not path.exists():
+        return None
+    if not path.is_file() or path.stat().st_size > LIMIT:
+        raise ValueError("unsupported file")
+    return path.read_bytes()
+
+def violations(name, raw):
+    if raw is None:
+        return collections.Counter()
+    s = raw.decode("utf-8-sig")
+    found = collections.Counter()
+    for line in s.splitlines():
+        if re.match(r"^(<{7} |>{7} |={7}$)",line):
+            found["conflict_marker"] += 1
+    if re.search(r"(^|/)(components|views|screens)/", name, re.I) and name.endswith((".js",".tsx",".ts",".jsx",".vue")):
+        for line in s.splitlines():
+            if re.search(r"""(?:from\s*|require\(\s*|import\(\s*)['"](?:@prisma/client|node:sqlite|stripe|better-sqlite3|(?:@/|(?:\.\.?/)+)(?:lib/)?(?:db|prisma))['"]""",line):
+                found["ui_direct_storage_or_billing"] += 1
+    if name.endswith(".py"):
+        try:
+            node = ast.parse(s)
+        except SyntaxError:
+            found["python_parse"] += 1
+        else:
+            for n in ast.walk(node):
+                if isinstance(n, ast.ExceptHandler) and len(n.body)==1 and isinstance(n.body[0],ast.Pass):
+                    if n.type is None or getattr(n.type,"id","") in ("BaseException","Exception"):
+                        found["broad_except_pass"] += 1
+    return found
+
+def run(o):
+    if git("rev-parse","--show-prefix").strip():
+        raise ValueError("run from repo root")
+    b = commit(o.base)
+    h = commit(o.head) if o.head else None
+    if h:
+        git("merge-base","--is-ancestor",b,h)
+    changed = paths("diff","--no-ext-diff","--no-textconv","--no-renames","--name-only","-z",b,*([h] if h else []),"--")
+    failures, unknown = [], []
+    if not h:
+        untracked = paths("ls-files","--others","--exclude-standard","-z")
+        if untracked:
+            changed.update(untracked)
+            unknown.append("untracked_files")
+        if git("ls-files","-u"):
+            unknown.append("unmerged_index")
+    checked = 0
+    for name in sorted(changed | set(POLICY)):
+        if name in POLICY or name.startswith((".github/workflows/", "tests/a03-")):
+            if name in changed:
+                failures.append([name,"protected_change"])
+            if name in POLICY:
+                new = read(h,name)
+                if not new or (name in POINTERS and (MARKER not in new or b"docs/ai-development.md" not in new)):
+                    failures.append([name,"missing_or_invalid"])
+                if not read(b,name):
+                    unknown.append("baseline_missing_policy")
+            continue
+        if pathlib.Path(name).suffix.lower() not in {".js",".ts",".jsx",".tsx",".mjs",".cjs",".py",".kt",".swift",".go",".java",".rs",".html",".php",".sh",".css",".vue",".rb",".dart"}:
+            continue
+        try:
+            a, z = read(b,name), read(h,name)
+            diff = violations(name,z) - violations(name,a)
+            failures.extend([name,k,v] for k,v in sorted(diff.items()))
+            checked += 1
+        except (ValueError, OSError, RecursionError):
+            unknown.append(name)
+    critical = ("usePitch.ts", "session-service.ts", "agentops/engine.py", "epubcheck.ts", "generated/check.py")
+    if any(x.endswith(critical) for x in changed):
+        evidence = [x for x in changed if re.search(r"(^|/)(tests?|__tests__)/|[.](spec|test)[.]",x)
+                    and x.endswith((".js",".ts",".mjs",".py",".tsx"))]
+        if not any(read(h,x) and read(h,x).strip() for x in evidence):
+            failures.append(["regression", "missing_test_change"])
+    mirrors = 0
+    for src, out in MIRRORS:
+        if not {src, out}.intersection(changed):
+            continue
+        try:
+            original = read(b,src)
+            if not original or original != read(b,out):
+                continue
+            mirrors += 1
+            source, deployed = read(h,src), read(h,out)
+            if source != deployed:
+                failures.append([src,"mirror_mismatch",out])
+            elif not source:
+                unknown.append("mirror_removed_or_empty:" + src)
+        except (ValueError, OSError):
+            unknown.append("mirror_unreadable:" + src)
+    status = 1 if failures else 2 if unknown else 0
+    return status, dict(base=b,head=h or "tracked-worktree",changed=len(changed),
+                        inspected=checked,mirror_pairs=mirrors,violations=failures,unverified=sorted(set(unknown)))
+
+if __name__ == "__main__":
+    parser=argparse.ArgumentParser()
+    parser.add_argument("--base",default="HEAD")
+    parser.add_argument("--head")
+    try:
+        status, details = run(parser.parse_args())
+    except Exception as exc:
+        status, details = 2, {"reason":type(exc).__name__}
+    print(json.dumps(dict(status=["PASS","FAIL","UNVERIFIED"][status],scope="static-delta",
+                          project_tests="UNVERIFIED",**details),sort_keys=True))
+    sys.exit(status)
