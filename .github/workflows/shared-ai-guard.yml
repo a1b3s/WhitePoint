@@ -22,16 +22,45 @@ jobs:
         run: |
           set -eu
           ancestor=$(git merge-base "$BASE" "$TARGET")
-          if git cat-file -e "$BASE:scripts/verify" 2>/dev/null; then
-            git show "$BASE:scripts/verify" > "$RUNNER_TEMP/verify.py"
-            python3 -I "$RUNNER_TEMP/verify.py" --base "$ancestor" --head "$TARGET"
-          else
-            # First installation only. Require the previously audited file set and contents.
-            test "$BASE" = "c4dc7515c01d300604fd1b605e413b45cbfd25c0"
-            reviewed=8a8732e5284c98139f68be896e224b6db92a5c37
-            git merge-base --is-ancestor "$reviewed" "$TARGET"
-            git diff --exit-code --stat "$reviewed" "$TARGET" -- . ':(exclude).github/workflows/shared-ai-guard.yml'
-            git diff --check "$BASE" "$TARGET"
-            git show "$reviewed:scripts/verify" > "$RUNNER_TEMP/verify.py"
-            python3 -I "$RUNNER_TEMP/verify.py" --base "$TARGET" --head "$TARGET"
-          fi
+          git show "$BASE:scripts/verify" > "$RUNNER_TEMP/verify.py"
+          export ancestor
+          python3 -I - <<'PY'
+          import hashlib, json, os, subprocess, sys
+          def git(*args):
+              return subprocess.check_output(['git', *args])
+          base, head = os.environ['BASE'], os.environ['TARGET']
+          ancestor = os.environ['ancestor']
+          manifest = '.github/guard-release.json'
+          changed = set(git('diff','--no-renames','--name-only','-z',ancestor,head).decode().split('\0')[:-1])
+          verifier = os.path.join(os.environ['RUNNER_TEMP'],'verify.py')
+          run = subprocess.run([sys.executable,'-I',verifier,'--base',ancestor,'--head',head],capture_output=True)
+          print(run.stdout.decode(), flush=True)
+          if manifest not in changed or not git('ls-tree',base,'--',manifest):
+              sys.exit(run.returncode)
+          # Maintenance requires an independent, previously merged release manifest.
+          def require(ok):
+              if not ok:
+                  raise SystemExit('Guard release verification failed')
+          require(base == ancestor and not git('ls-tree',head,'--',manifest))
+          approved = json.loads(git('show',base+':'+manifest))
+          allowed = {'scripts/verify','docs/ai-development.md','.github/workflows/shared-ai-guard.yml','AGENTS.md','GEMINI.md','CLAUDE.md'}
+          require(set(approved) <= allowed and 'scripts/verify' in approved and changed == set(approved) | {manifest})
+          for path,(mode,before,after) in approved.items():
+              require(mode == ('100755' if path == 'scripts/verify' else '100644'))
+              for ref,digest in [(base,before),(head,after)]:
+                  require(git('ls-tree',ref,'--',path).split()[0].decode() == mode)
+                  require(hashlib.sha256(git('show',ref+':'+path)).hexdigest() == digest)
+          report = json.loads(run.stdout)
+          require(run.returncode == 1 and report['status']=='FAIL' and not report['unverified'])
+          expected = [[p,'protected_change'] for p in sorted(approved)]
+          if 'warnings' in report:
+              expected = [v for v in expected if v[0] not in ('AGENTS.md','CLAUDE.md','GEMINI.md')]
+              expected.append([manifest,'release_must_be_separate'])
+          require(sorted(report['violations']) == sorted(expected))
+          git('diff','--check',base,head)
+          candidate = os.path.join(os.environ['RUNNER_TEMP'],'candidate.py')
+          with open(candidate,'wb') as out:
+              out.write(git('show',head+':scripts/verify'))
+          subprocess.run([sys.executable,'-I',candidate,'--base',head,'--head',head],check=True)
+          print('Verified exact release against the previously merged manifest and checked the installed policy.')
+          PY

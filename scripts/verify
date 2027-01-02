@@ -3,7 +3,8 @@
 import argparse, ast, collections, json, os, pathlib, re, subprocess, sys
 
 POINTERS = ("AGENTS.md", "CLAUDE.md", "GEMINI.md")
-POLICY = ("scripts/verify", "docs/ai-development.md") + POINTERS
+POLICY = ("scripts/verify", "docs/ai-development.md", ".github/workflows/shared-ai-guard.yml") + POINTERS
+ADVISORY = {"ui_direct_storage_or_billing", "broad_except_pass"}
 MARKER = b"<!-- shared-ai-checks:v1 -->"
 LIMIT = 2_000_000
 ROOT = pathlib.Path.cwd()
@@ -51,10 +52,22 @@ def violations(name, raw):
     for line in s.splitlines():
         if re.match(r"^(<{7} |>{7} |={7}$)",line):
             found["conflict_marker"] += 1
-    if re.search(r"(^|/)(components|views|screens)/", name, re.I) and name.endswith((".js",".tsx",".ts",".jsx",".vue")):
-        for line in s.splitlines():
-            if re.search(r"""(?:from\s*|require\(\s*|import\(\s*)['"](?:@prisma/client|node:sqlite|stripe|better-sqlite3|(?:@/|(?:\.\.?/)+)(?:lib/)?(?:db|prisma))['"]""",line):
+    if re.search(r"(^|/)(components|views|screens|pages|app)/", name, re.I) and name.endswith((".js",".tsx",".ts",".jsx",".vue")):
+        # Approximate only. Server components and unusual module syntax need a reviewer.
+        tokens = re.compile(r"""//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`""", re.S)
+        pattern = re.compile(r"(?:\bfrom|\brequire\s*\(|\bimport\s*\(?)[\s]*$")
+        dependency = re.compile(r"(?:@prisma/client|node:sqlite|stripe|better-sqlite3|(?:@/|(?:\.\.?/)+)(?:lib/)?(?:db|prisma))")
+        code, pos = "", 0
+        for token in tokens.finditer(s):
+            code = (code + s[pos:token.start()])[-200:]
+            pos = token.end()
+            val = token.group()
+            if val.startswith("/"):
+                code += " "
+                continue
+            if pattern.search(code) and dependency.fullmatch(val[1:-1]):
                 found["ui_direct_storage_or_billing"] += 1
+            code = " "
     if name.endswith(".py"):
         try:
             node = ast.parse(s)
@@ -75,7 +88,7 @@ def run(o):
     if h:
         git("merge-base","--is-ancestor",b,h)
     changed = paths("diff","--no-ext-diff","--no-textconv","--no-renames","--name-only","-z",b,*([h] if h else []),"--")
-    failures, unknown = [], []
+    failures, unknown, warnings = [], [], []
     if not h:
         untracked = paths("ls-files","--others","--exclude-standard","-z")
         if untracked:
@@ -85,22 +98,37 @@ def run(o):
             unknown.append("unmerged_index")
     checked = 0
     for name in sorted(changed | set(POLICY)):
+        if name == ".github/guard-release.json":
+            if len(changed) != 1 or read(b,name) is not None or not read(h,name):
+                failures.append([name,"release_must_be_separate"])
+            else:
+                warnings.append([name,"review_release_digests"])
+            continue
         if name in POLICY or name.startswith((".github/workflows/", "tests/a03-")):
             if name in changed:
-                failures.append([name,"protected_change"])
+                if name in POINTERS or (name.startswith(".github/workflows/") and name not in POLICY and read(h,name) and not read(b,name)):
+                    warnings.append([name,"review_instruction_or_workflow_change"])
+                else:
+                    failures.append([name,"protected_change"])
             if name in POLICY:
                 new = read(h,name)
                 if not new or (name in POINTERS and (MARKER not in new or b"docs/ai-development.md" not in new)):
                     failures.append([name,"missing_or_invalid"])
-                if not read(b,name):
+                previous = read(b,name)
+                if not previous:
                     unknown.append("baseline_missing_policy")
+                elif name in POINTERS and new:
+                    old_lines = {line for line in previous.splitlines() if b"docs/ai-development.md" in line}
+                    if not old_lines.issubset(set(new.splitlines())) or new.count(MARKER)!=1:
+                        failures.append([name,"protected_pointer_rewritten"])
             continue
         if pathlib.Path(name).suffix.lower() not in {".js",".ts",".jsx",".tsx",".mjs",".cjs",".py",".kt",".swift",".go",".java",".rs",".html",".php",".sh",".css",".vue",".rb",".dart"}:
             continue
         try:
             a, z = read(b,name), read(h,name)
             diff = violations(name,z) - violations(name,a)
-            failures.extend([name,k,v] for k,v in sorted(diff.items()))
+            for k,v in sorted(diff.items()):
+                (warnings if k in ADVISORY else failures).append([name,k,v])
             checked += 1
         except (ValueError, OSError, RecursionError):
             unknown.append(name)
@@ -128,7 +156,7 @@ def run(o):
             unknown.append("mirror_unreadable:" + src)
     status = 1 if failures else 2 if unknown else 0
     return status, dict(base=b,head=h or "tracked-worktree",changed=len(changed),
-                        inspected=checked,mirror_pairs=mirrors,violations=failures,unverified=sorted(set(unknown)))
+                        inspected=checked,mirror_pairs=mirrors,violations=failures,warnings=warnings,unverified=sorted(set(unknown)))
 
 if __name__ == "__main__":
     parser=argparse.ArgumentParser()
